@@ -1,17 +1,38 @@
+x-app-build: &app-build
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: teracyte-analysis:local
+
+x-app-env: &app-env
+  POSTGRES_URL: postgresql://${POSTGRES_USER:-starter}:${POSTGRES_PASSWORD:-starter}@postgres:5432/experiments
+  MONGO_URL: mongodb://mongo:27017
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+
+x-deps-healthy: &deps-healthy
+  postgres:
+    condition: service_healthy
+  mongo:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
 services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: starter
-      POSTGRES_PASSWORD: starter
+      POSTGRES_USER: ${POSTGRES_USER:-starter}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-starter}
       POSTGRES_DB: experiments
     ports:
       - "127.0.0.1:15432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U starter -d experiments"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d experiments"]
       interval: 2s
       timeout: 2s
       retries: 30
+
   mongo:
     image: mongo:7
     ports:
@@ -21,6 +42,7 @@ services:
       interval: 3s
       timeout: 3s
       retries: 30
+
   redis:
     image: redis:7-alpine
     ports:
@@ -30,3 +52,51 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
+
+  api:
+    <<: *app-build
+    environment: *app-env
+    command: ["python", "-m", "uvicorn", "services.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - app-data:/app/data
+    depends_on: *deps-healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    <<: *app-build
+    environment: *app-env
+    command: ["python", "-m", "celery", "-A", "services.api.tasks.celery_app", "worker", "--loglevel=INFO"]
+    volumes:
+      - app-data:/app/data
+    depends_on: *deps-healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "celery", "-A", "services.api.tasks.celery_app", "inspect", "ping", "--timeout", "5"]
+      interval: 10s
+      timeout: 15s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  # One-shot analysis job. Not started by `docker compose up`; run it explicitly with
+  # `docker compose run --rm runner ...` so the exit code of the job is returned to the caller.
+  runner:
+    <<: *app-build
+    profiles: ["jobs"]
+    environment: *app-env
+    command: ["python", "-m", "scripts.run_local", "--experiment-id", "demo-local"]
+    volumes:
+      - app-data:/app/data
+    depends_on: *deps-healthy
+    restart: "no"
+
+volumes:
+  # Survives `docker compose down`; removed only by `docker compose down -v`.
+  app-data:
