@@ -27,6 +27,7 @@ RUN python -m pip install --no-cache-dir \
 COPY services/ services/
 COPY pipelines/ pipelines/
 COPY scripts/ scripts/
+COPY tests/e2e_verify.py tests/e2e_verify.py
 
 # Mount point for the shared data volume. Owned by app so a fresh named volume is writable.
 RUN mkdir -p /app/data && chown app:app /app/data
