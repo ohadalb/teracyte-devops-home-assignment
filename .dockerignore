@@ -1,0 +1,52 @@
+# Keep the build context small and free of data, model weights, secrets and host state.
+.git
+.gitignore
+.venv
+venv
+env
+
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Generated data and model artifacts (fixtures, outputs, weights) must never enter an image.
+data
+**/data
+models
+**/models
+*.weights
+*.onnx
+*.pt
+*.pth
+*.h5
+*.safetensors
+
+# Secrets and local environment files.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Infrastructure state, agent tooling and documentation are not runtime inputs.
+infra
+**/.terraform
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.plan
+.claude
+CLAUDE.md
+docs
+tasks
+examples/model_lifecycle/notebook.ipynb
+Dockerfile
+.dockerignore
+compose.yaml
+
+# Editor settings and root-level docs (README, EVIDENCE, ARCHITECTURE) are not runtime inputs.
+.vscode
+.idea
+*.md
