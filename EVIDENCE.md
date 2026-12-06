@@ -151,3 +151,49 @@ $ docker compose down
 [exit=0]
 ~~~
 
+## Task 2 — Verify an experiment
+
+The command runs the five-image analysis through `scripts/run_local.py` with a fresh experiment ID, then checks the PostgreSQL rows and the MongoDB status against an independently computed digest, with a 180 s monotonic timeout. It exits 0 when every check passes and 1 otherwise.
+
+### 1. Successful run (five images, duration)
+
+~~~bash
+$ docker compose run --rm runner python -m tests.e2e_verify
+~~~
+
+~~~
+ ...
+experiment_id=e2e-20261206T150411Z expected_sha256=70b292c8f995c6aa958263c61bbfd4a96a3334466f78b158f7f5015035cbf95f source=computed from fixture data/model/model.weights
+...
+duration_seconds=11.84 limit=180
+PASS postgres.row_count rows=5 expected=5
+PASS postgres.image_ids image_ids=['image-001', 'image-002', 'image-003', 'image-004', 'image-005']
+PASS postgres.model_sha256 all rows match expected
+PASS mongo.status status=COMPLETED
+PASS mongo.result_count result_count=5
+RESULT: PASS
+[exit=0]
+~~~
+
+### 2. Deliberate failure: wrong expected digest
+
+~~~bash
+$ docker compose run --rm runner python -m tests.e2e_verify --expected-sha256 0000000000000000000000000000000000000000000000000000000000000000
+~~~
+
+~~~
+ ...
+experiment_id=e2e-20261206T150430Z expected_sha256=0000000000000000000000000000000000000000000000000000000000000000 source=--expected-sha256
+...
+duration_seconds=11.88 limit=180
+PASS postgres.row_count rows=5 expected=5
+PASS postgres.image_ids image_ids=['image-001', 'image-002', 'image-003', 'image-004', 'image-005']
+FAIL postgres.model_sha256 mismatched=[('image-001', '70b292c8f995c6aa958263c61bbfd4a96a3334466f78b158f7f5015035cbf95f'), …]
+PASS mongo.status status=COMPLETED
+PASS mongo.result_count result_count=5
+RESULT: FAIL
+[exit=1]
+~~~
+
+The `mismatched=` list is shortened: only the first entry is shown and `…` stands for the other four rows, which all mismatch.
+
