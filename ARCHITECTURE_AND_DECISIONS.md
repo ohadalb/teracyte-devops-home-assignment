@@ -320,3 +320,112 @@ Not included in the two calculations:
   - Interruptions add latency to a batch, and a reclaimed node loses its cache.
   - That upsert must stay in place: if `db_update` were changed to a plain insert, retries would create duplicate rows.
   - The 20% overhead is the worksheet's assumption and needs measuring.
+
+## Task 5 — Storage with Terraform
+
+`infra/` implements the **Amazon S3** node of the Task 4 diagram, and nothing else: no network, cluster or database. Files:
+- `versions.tf`: Terraform `>= 1.6, < 2.0`, AWS provider `~> 5.0`.
+- `variables.tf`, `main.tf`, `outputs.tf`.
+- `example.tfvars`: example inputs, no credentials.
+- `.terraform.lock.hcl`: committed.
+
+`.terraform/`, state, saved plans and real `*.tfvars` are gitignored.
+
+```mermaid
+flowchart LR
+  PRE["preprocess"]
+  TR["training<br/>model_handoff publish"]
+  INF["ml_infer"]
+
+  subgraph IMG["images bucket · private · encrypted · HTTPS only"]
+    direction LR
+    subgraph RAWP["raw/"]
+      direction LR
+      R1["S3 Standard<br/>day 0 to 7"] -- "day 7" --> R2["Glacier IR<br/>day 7 to 30"] -- "day 30" --> RX(["deleted"])
+    end
+    subgraph MSKP["masks/"]
+      direction LR
+      M1["S3 Standard<br/>day 0 to 30"] -- "day 30" --> MX(["deleted"])
+    end
+  end
+
+  subgraph MOD["models bucket · private · encrypted · HTTPS only · versioned"]
+    P1["published/version/<br/>model.json<br/>evaluation.json<br/>handoff.json<br/>kept forever"]
+  end
+
+  PRE --> R1
+  PRE --> M1
+  TR --> P1
+  P1 -- "MODEL_PATH" --> INF
+
+  classDef hot fill:#fde2c8,stroke:#d9822b,color:#000
+  classDef cool fill:#d6e8fa,stroke:#3b7dd8,color:#000
+  classDef gone fill:#f8d0d0,stroke:#c0392b,color:#000
+  classDef keep fill:#d5f0d5,stroke:#2e8b57,color:#000
+  class R1,M1 hot
+  class R2 cool
+  class RX,MX gone
+  class P1 keep
+```
+
+Colours: orange = hot (S3 Standard), blue = cool (Glacier IR), red = deleted by lifecycle, green = kept (no expiration).
+
+| Data | Resource and location | Lifecycle rule | Variables |
+|---|---|---|---|
+| Raw images | `aws_s3_bucket.images`, prefix `raw/` | `raw-images-hot-cool-expire`: S3 Standard until day 7, then `GLACIER_IR`, expired at day 30 | `raw_hot_days`, `raw_cool_storage_class`, `raw_retention_days` |
+| Masks | `aws_s3_bucket.images`, prefix `masks/` | `masks-hot-expire`: S3 Standard, expired at day 30 | `mask_retention_days` |
+| Model artifacts | `aws_s3_bucket.models`, prefix `published/` | None: a separate bucket, so no image rule can match it. Versioning is on | — |
+| Both buckets (one set of resources per bucket, `.images` and `.models`) | `aws_s3_bucket_public_access_block` (all 4 flags), `aws_s3_bucket_ownership_controls` (`BucketOwnerEnforced`, no ACLs), `aws_s3_bucket_server_side_encryption_configuration` (SSE-S3), `aws_s3_bucket_policy` (deny non-HTTPS requests) | `abort-incomplete-uploads` after 1 day (images bucket only) | `force_destroy` |
+
+**Outputs:** `images_bucket`, `models_bucket`, `raw_images_uri`, `masks_uri`, `models_uri` (`s3://…/published/`), `bucket_arns` (for IRSA policies) and `retention_summary`.
+
+### Cool tier, minimum retention and lifecycle timing
+
+- **Why `GLACIER_IR` and not Standard-IA:** S3 accepts a lifecycle transition to `STANDARD_IA` or `ONEZONE_IA` only after an object is **30 days** old. The worksheet's day-7 cool tier is therefore impossible with Standard-IA. `GLACIER_IR` (Glacier Instant Retrieval) accepts day 7 and still reads in milliseconds. 
+- **Minimum storage duration:** Glacier Instant Retrieval bills each object for at least **90 days**. A raw image deleted at day 30 has spent 23 days there but is billed as if it had stayed 90.
+  - With the worksheet rates (per GiB-month, 30-day month), the lifetime cost of 1 GiB of raw images is:
+    - **staying hot for all 30 days:** 30/30 × $0.02 = **$0.0200**;
+    - **hot 7 days, then Glacier IR billed for its 90-day minimum:** 7/30 × $0.02 + 90/30 × $0.01 = $0.0047 + $0.0300 = **$0.0347**.
+    
+    So with a 90-day minimum the cool tier costs about 1.7× more than staying hot.
+  - The $1,123.05 per month saving from Task 4 holds only under the worksheet's assumption that there is no minimum duration.
+  - Before applying, check dated AWS prices: whether the cool tier saves money depends on the real Standard: Glacier IR price ratio. If it doesn't, the fix is to keep raw images in S3 Standard until deletion by removing the `transition` block from the raw rule. Changing `raw_hot_days` alone does not help: any move to Glacier IR still pays the 90-day minimum. Retention and the delete date don't change.
+- **Lifecycle timing:**
+  - S3 counts object age from creation and rounds it to the next midnight UTC.
+  - Transitions and expirations run asynchronously, so an object can be removed a day or more after its due date. Billing stops at the due date for expirations.
+  - Each lifecycle transition is a billed request per object. At 500,000 raw images a day, that is 500,000 transition requests a day.
+  - Objects smaller than 128 KiB are billed as 128 KiB in Glacier IR. That doesn't matter here: images are 10 MiB and masks 1 MiB.
+
+### What expiration and cleanup delete
+
+- **Lifecycle:** every object under `raw/` and `masks/` in the images bucket is deleted **permanently** at day 30. The bucket is unversioned, so there is no recovery. Anything that must be kept longer has to be copied to another prefix or bucket first. Nothing in the models bucket ever expires.
+- **`terraform destroy`:** it removes both buckets, their policies and their rules. With `force_destroy = false` (the default), it refuses while a bucket still contains objects, so models cannot be wiped by accident. Old model versions stay until someone deletes them explicitly.
+
+### Credentials, shared state and locking (production)
+
+- **Credentials:** none in code or tfvars. Locally they come from `AWS_PROFILE` / IAM Identity Center (SSO). In CI, GitHub OIDC assumes an IAM role with short-lived credentials and no stored keys. The repository CI uses no credentials at all, because it only runs `fmt`/`init -backend=false`/`validate`.
+- **Shared state:** an S3 backend in a separate, versioned, encrypted state bucket, with public access blocked and access limited to the Terraform role.
+- **Locking:** a DynamoDB lock table for Terraform 1.8. Terraform 1.10+ can lock with `use_lockfile = true` in the S3 backend instead.
+- **Plans:** `plan` on pull requests and `apply` on merge to `main`. Applies are serialized by the lock.
+
+### Expected charges
+
+The charges are those of Task 4 Calculation 1:
+- storage per GiB-month in each class;
+- PUT/GET requests: two PUTs per image (the raw image and its mask), so 1,000,000 PUTs a day, plus every read;
+- lifecycle transition requests;
+- Glacier IR retrieval per GiB when old raw images are re-read;
+- the 90-day minimum-duration charge above.
+
+Empty buckets cost close to nothing. `validate` doesn't estimate any of this. Real prices are not researched.
+
+### Portability
+
+The provider-specific parts are confined to `infra/`. The application sees only locations (the `*_uri` outputs and `MODEL_PATH`) and the open JSON model files. On another provider, the same interface maps to its object storage, private containers and lifecycle policy. Business code doesn't change. The prefixes (`raw/`, `masks/`, `published/<version>/`) and the retention variables stay the same.
+
+
+### Decision 10: two buckets, with prefixes inside the images bucket
+
+- **Why:** model retention is kept completely separate from short-lived image retention. No prefix typo in a lifecycle rule can expire a model. The models bucket can have its own versioning and IAM, for example training writes only `published/`. Raw images and masks share one bucket because they have the same owner and access pattern; they differ only in lifecycle, and prefix filters handle that.
+- **Alternative:** three buckets (raw, masks, models), or one bucket with three prefixes. Three buckets give the cleanest per-bucket IAM and metrics. One bucket is the simplest, but then a model artifact is one wrong filter away from deletion.
+- **Trade-off:** IAM and metrics for raw images vs masks must use prefix conditions instead of separate buckets. It's also two buckets to name, secure and destroy, not one.
