@@ -481,8 +481,64 @@ Derived from the `paths:` filters in `.github/workflows/ci-core-dev.yml` and `ci
 |---|---|---|
 | API or Celery (`services/**`) | ci-core-dev | unit-tests, compose-e2e |
 | Production analysis steps (`pipelines/**`) | ci-core-dev | compose-e2e (pipeline E2E, plus model-consumer check against the static fixture `tests/fixtures/consumer-model/model.json`; no training) |
-| Terraform (`infra/**`) | ci-core-dev | terraform, via the composite action `.github/actions/terraform-validate` (`fmt -check`, `init -backend=false`, `validate`; skipped until `infra/*.tf` exists, Task 5) |
+| Terraform (`infra/**`) | ci-core-dev | terraform, via the composite action `.github/actions/terraform-validate` (`fmt -check`, `init -backend=false`, `validate`; runs since Task 5 added `infra/*.tf`) |
 | Notebook, training or evaluation (`examples/model_lifecycle/**`) | ci-data-ml | candidate |
 | Model-only candidate | ci-data-ml | candidate (publish and consumer check, no promote, no image build); started manually with `workflow_dispatch`, since model artifacts live in gitignored `data/` |
 | Shared: `scripts/run_local.py`, `tests/e2e_verify.py`, `requirements*.txt`, `compose.yaml`, `scripts/model_handoff.py` | both | ci-core-dev unit-tests and compose-e2e; ci-data-ml candidate |
+
+
+## Task 5 — Storage with Terraform
+
+Run from `infra/` with Terraform v1.8.2 on Windows (Git Bash). `init` downloaded the AWS provider from the public registry (network access was available). No AWS credentials were used. `plan` and `apply` were not run.
+
+### 1. Formatting
+
+~~~bash
+$ terraform fmt -check -recursive
+~~~
+
+~~~
+[exit=0]
+~~~
+
+### 2. Initialization without a backend
+
+~~~bash
+$ terraform init -backend=false
+~~~
+
+~~~
+Initializing provider plugins...
+- Reusing previous version of hashicorp/aws from the dependency lock file
+- Installing hashicorp/aws v5.100.0...
+- Installed hashicorp/aws v5.100.0 (signed by HashiCorp)
+
+Terraform has been successfully initialized!
+...
+[exit=0]
+~~~
+
+### 3. Validation
+
+~~~bash
+$ terraform validate
+~~~
+
+~~~
+Success! The configuration is valid.
+[exit=0]
+~~~
+
+### Example inputs (`infra/example.tfvars`)
+
+~~~hcl
+aws_region             = "eu-central-1"
+name_prefix            = "teracyte-lab-example"
+environment            = "dev"
+raw_hot_days           = 7
+raw_cool_storage_class = "GLACIER_IR"
+raw_retention_days     = 30
+mask_retention_days    = 30
+force_destroy          = false
+~~~
 

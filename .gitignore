@@ -11,3 +11,8 @@ data/
 *.tfstate.*
 *.tfplan
 *.plan
+
+# Real tfvars may hold account-specific values; only the example is committed.
+*.tfvars
+!infra/example.tfvars
+crash.log
