@@ -529,6 +529,36 @@ Success! The configuration is valid.
 [exit=0]
 ~~~
 
+### 4. Dev CI on GitHub Actions
+
+`ci-core-dev` ran on commit `aa9ce22`, triggered by the `infra/**` path filter. `ci-data-ml` did not run, as expected, because no model paths changed. The Terraform job ran the composite action `.github/actions/terraform-validate`; before Task 5 its validation step was always skipped.
+
+| Run | Event | Terraform job | Unit tests | Build and compose E2E |
+|---|---|---|---|---|
+| [47904842741](https://github.com/ohadalb/teracyte-devops-home-assignment/actions/runs/47904842741) | `pull_request` on `feat/task-5-terraform-storage` | success (21 s) | success | success |
+| [47905041727](https://github.com/ohadalb/teracyte-devops-home-assignment/actions/runs/47905041727) | `push` to `main` after merging PR #5 | success (18 s) | success | success |
+
+**ci-core-dev → Terraform fmt, init (no backend) and validate → Terraform validation** (run 47904842741, colour codes removed)
+
+~~~
+Run terraform fmt -check -recursive
+Run terraform init -backend=false -input=false
+- Installed hashicorp/aws v5.100.0 (signed by HashiCorp)
+Terraform has been successfully initialized!
+Run terraform validate
+Success! The configuration is valid.
+~~~
+
+Job summary written by the action:
+
+| Step | Outcome |
+|---|---|
+| fmt -check -recursive | success |
+| init -backend=false | success |
+| validate | success |
+
+On the Linux runner, `init` installed the provider using the committed `.terraform.lock.hcl` (with its `linux_amd64` hashes). No cloud credentials were configured, and the job ran no `plan` or `apply`.
+
 ### Example inputs (`infra/example.tfvars`)
 
 ~~~hcl
