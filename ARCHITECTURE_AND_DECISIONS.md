@@ -148,3 +148,175 @@ Moving training and storage to another provider changes the registry location (`
 - **Why:** `fmt -check`, `init -backend=false` and `validate` are written once in `.github/actions/terraform-validate/action.yml`, and each workflow calls them with one `uses:` step. A future workflow or a new Terraform folder (for example a second environment) reuses it by changing `working_directory`; the Terraform version is set in one input. The action also writes a summary table to the job page.
 - **Alternative:** write the three `terraform` commands directly in `ci-core-dev.yml`. That is simpler to read in one file, and it is enough while only one workflow checks Terraform.
 - **Trade-off:** one more file to know about, and the caller must check out the repo before calling the action. A composite action also can't hold the `hashFiles()` guard at job level, so the "skip until `infra/*.tf` exists" check stays in the calling workflow.
+
+## Task 4 — Cost-conscious cloud deployment
+
+
+```mermaid
+flowchart TD
+  U["Users / lab clients"] --> LB
+  NBU["Notebook users<br/>(Data/ML)"] --> HUB
+
+  subgraph PUB["Public subnets"]
+    LB["Application Load Balancer<br/>TLS termination"]
+  end
+
+  subgraph K8S["Amazon EKS — private subnets"]
+    subgraph REL["Reliable on-demand node group"]
+      API["api — FastAPI<br/>Deployment + HPA"]
+      WRK["worker — Celery<br/>Deployment + KEDA (Redis queue depth)"]
+    end
+    subgraph SPOT["Spot CPU node pool — scales to 0"]
+      ANA["Batch analysis Jobs<br/>preprocess → ml_infer → db_update<br/>model cache per node"]
+    end
+    subgraph NBP["Notebook node pool — scales to 0"]
+      HUB["JupyterHub<br/>idle culling"]
+    end
+    subgraph GPU["GPU node pool — taint nvidia.com/gpu, scales to 0"]
+      TRN["Training Jobs<br/>initContainer prefetch, /dev/shm<br/>checkpoints"]
+    end
+  end
+
+  subgraph DATA["Private data subnets + VPC endpoints"]
+    PG[("Amazon RDS PostgreSQL<br/>image_metrics")]
+    MG[("MongoDB Atlas on AWS<br/>(or Amazon DocumentDB)<br/>experiment status")]
+    RD[("Amazon ElastiCache Redis<br/>Celery broker")]
+    S3[("Amazon S3<br/>raw images, masks, reports,<br/>datasets, checkpoints,<br/>published/&lt;version&gt;/ models")]
+  end
+
+  LB --> API
+  API --> PG
+  API --> MG
+  API --> RD
+  WRK --> RD
+  WRK --> S3
+  ANA --> S3
+  ANA --> PG
+  ANA --> MG
+  HUB --> S3
+  TRN --> S3
+```
+
+### Placement and capacity class
+
+| Local (`compose.yaml`) | AWS | Capacity |
+|---|---|---|
+| `api` | EKS Deployment + ALB, HPA | **Reliable** on-demand, min 2 replicas across zones |
+| `worker` + `redis` | EKS Deployment + KEDA; ElastiCache | Worker: on-demand, scales with queue depth; Redis: **reliable** managed |
+| `runner` (production batch analysis) | Kubernetes Jobs on a Spot CPU pool (Karpenter) | **Spot**, scale to zero; Jobs retry, so an interruption reruns one batch |
+| Notebook users | JupyterHub on EKS | **Scale to zero**, idle servers culled |
+| Training workers | GPU node pool, tainted | GPU node pool, tainted | **Spot** when checkpointed, otherwise on-demand; scale to zero |
+| `postgres` | RDS PostgreSQL | **Reliable**, Multi-AZ in production, automated backups |
+| `mongo` | MongoDB Atlas on AWS (or Amazon DocumentDB) | **Reliable** managed |
+| `data/objects`, datasets, `data/model-registry` | S3 + gateway endpoint | Storage, lifecycle tiers (Calculation 1, Task 5) |
+
+**Why this split:** the API, the broker and the databases serve users or hold state, so losing a node would be visible or lose data. They stay on reliable capacity. Batch analysis and checkpointed training can be retried, so they can run on Spot. Notebooks, GPU nodes and the batch pool are idle most of the day, so they scale to zero.
+
+### Calculation 1: storage policy (steady state, 30-day month, 1 GiB = 1,024 MiB)
+
+Daily volume:
+- raw: 500,000 × 10 MiB ÷ 1,024 = **4,882.81 GiB/day**
+- masks: 500,000 × 1 MiB ÷ 1,024 = **488.28 GiB/day**
+
+| Policy | Tier capacity (daily GiB × days retained) | Monthly cost |
+|---|---|---|
+| **Baseline:** everything hot 30 days | (4,882.81 + 488.28) × 30 = 161,132.81 GiB hot | 161,132.81 × $0.02 = **$3,222.66** |
+| **Alternative:** raw hot 7 days + cool 23 days, masks hot 30 days | raw hot 4,882.81 × 7 = 34,179.69 GiB<br/>raw cool 4,882.81 × 23 = 112,304.69 GiB<br/>masks hot 488.28 × 30 = 14,648.44 GiB<br/>total 161,132.81 GiB | 34,179.69 × $0.02 = $683.59<br/>112,304.69 × $0.01 = $1,123.05<br/>14,648.44 × $0.02 = $292.97<br/>**$2,099.61** |
+
+**Difference:** $3,222.66 − $2,099.61 = **$1,123.05/month cheaper** (−34.8%). Both policies hold the same 161,132.81 GiB; only the tier changes.
+
+**Trade-off:** re-analysing a raw image older than 7 days reads it from the cool tier. That typically adds per-GiB retrieval charges, and cool tiers can have minimum storage durations. Re-runs on old data become slower and cost extra. **Recommendation:** use the alternative, because most re-analysis happens in the first week because of spot instances.
+
+### Calculation 2: production analysis compute and model delivery
+
+| Item | Formula | Result |
+|---|---|---|
+| On-Demand compute | 100 node-h/day × $0.20 × 30 | **$600.00/month** |
+| Spot compute | 100 × 1.20 = 120 node-h/day × $0.06 × 30 | **$216.00/month** |
+| Spot saving | $600 − $216 | **$384.00/month** (−64%) |
+| Model transfer, no cache | 2,000 downloads × 1.5 GiB | **3,000 GiB/day** (90,000 GiB/month) |
+| Model transfer, cache | 4 warmups × 1.5 GiB | **6 GiB/day** (180 GiB/month), −99.8% |
+
+**Recommendation:** run production analysis on Spot with a per-node model cache. Even with 20% retries, Spot costs about a third of On-Demand.
+
+**Startup benefit of the cache:** without it, every job first downloads 1.5 GiB. With it, the job checks the digest against the cached file and starts immediately. Only the first job on a fresh node pays the download.
+
+**Cache loss on interrupted nodes:** a reclaimed Spot node loses its local cache, so the replacement node warms up again. With more interruptions, there are more than 4 warmups/day. That's still far below 2,000 downloads.
+
+**Where network charges may apply** (no price supplied, so none is invented):
+- Cross-AZ traffic between nodes and the cache.
+- NAT gateway processing, if storage is reached without the S3 gateway endpoint.
+- Cross-region reads, if the bucket and the cluster are in different regions.
+- Internet egress, if a client downloads reports or models from outside the cloud.
+
+### Omitted costs and risks
+
+Not included in the two calculations:
+- **Storage operations:** request charges (PUT/GET per object; 500,000 images plus 500,000 masks a day) and cool-tier retrieval.
+- **Platform fees:** the EKS control-plane fee, load balancer hours, and NAT gateways.
+- **Databases:** managed database instances, plus Multi-AZ standby and backup storage.
+- **Operations:** monitoring/log ingestion and Redis.
+- **Secrets:** AWS Secrets Manager charges per stored secret per month plus per API call. Here there are a few secrets: the PostgreSQL, MongoDB and Redis credentials. External Secrets caches them and refreshes on an interval, so the per-call charge stays small. The cost is small but recurring, and it grows with the number of environments (dev, staging, prod).
+- **Jupyter (notebook users):** the worksheet covers production analysis only, not notebooks. Notebook costs are:
+  - node-hours on the notebook pool while servers run (GPU notebooks cost the most);
+  - one persistent EBS volume per user for the home directory, charged even when the server is stopped;
+  - S3 reads of datasets.
+  
+  Idle culling and scale-to-zero (below) remove the compute cost when nobody works, but not the EBS volumes. Unused volumes need a retention rule.
+- **Interruptions:** the 20% retry overhead is an assumption; a bad Spot day can be higher.
+
+### GPU utilization, idle notebooks and interrupted training
+
+- **GPU utilization:** a GPU that waits for data is paid while idle. To keep it busy:
+  - prefetch the dataset into local disk with an initContainer;
+  - size `/dev/shm` for the DataLoader workers;
+  - watch utilization with the DCGM exporter.
+  
+  If utilization stays low, the fix is in data loading, not a bigger GPU.
+- **Idle notebooks:** JupyterHub culls servers idle for a set time (for example 1 hour), and the notebook pool scales to zero overnight. A forgotten GPU notebook is the most common silent cost. GPU notebooks need explicit request, with a shorter idle limit.
+- **Interrupted training:** on Spot, a job without checkpoints restarts from zero and pays the whole run again. Checkpointing to object storage every N minutes limits the loss to at most N minutes of GPU time, plus the checkpoint storage. Short jobs that can't checkpoint run on-demand.
+
+### Security (short)
+
+- **Network:** only the load balancer is public. Nodes, jobs and databases sit in private subnets. Security groups only allow load balancer → API → data stores. Object storage is reached through the S3 gateway endpoint.
+- **Identity:** IRSA (IAM Roles for Service Accounts) through OIDC; there are no static keys. Least privilege per prefix: training writes `candidates/`; analysis only reads `published/`.
+- **Secrets:** database and Redis credentials are kept in AWS Secrets Manager and injected at runtime by External Secrets. In this repo they come from `.env`.
+
+
+### Migration outline: moving analysis, training and storage off AWS
+
+| Step | What changes | How it is verified | Rollback |
+|---|---|---|---|
+| Infrastructure (Terraform) | The same tool, state handling and CI checks (`fmt`, `init`, `validate`, then `plan`/`apply`) are kept. The provider-specific modules are rewritten: S3 → the new object storage, EKS → the new Kubernetes service, RDS/ElastiCache → their equivalents, IAM/IRSA → the new identity model. CloudFormation would have to be rewritten as a different tool and language. | `terraform plan` shows the expected resources; `validate` passes in CI | The AWS stack stays untouched until cut-over |
+| Secrets | Re-create the PostgreSQL, MongoDB and Redis credentials in the new provider's secret store. Rotate them, don't copy old values. Only the External Secrets `SecretStore` changes (backend and identity); pods still read the same Kubernetes Secret names. | Pods start and connect; no secret value in Git or images | Point the `SecretStore` back to AWS Secrets Manager |
+| Kubernetes objects (GitOps) | Deployments, Jobs, HPA/KEDA, ConfigMaps and External Secrets live in Git, and Argo CD syncs them. The new cluster is registered in Argo CD and given a provider overlay (Kustomize/Helm values for storage class, ingress, node pools, image registry), then synced from the same Git repo. Images are copied from ECR to the new registry, or pulled from a shared registry. | Argo CD shows every app `Synced` and `Healthy` on the new cluster | Old cluster still synced from the same Git; switch traffic back |
+| Configuration and credentials | Connection URLs (`POSTGRES_URL`, `MONGO_URL`, `CELERY_*`), `MODEL_PATH`, storage location, identity binding (IRSA → the new provider's workload identity) | API starts, readiness probe passes | Revert the config / Helm values |
+| Data transfer | Copy S3 to the new object storage, dump/restore PostgreSQL, export/import MongoDB, copy published models with their `handoff.json` | Object counts, and the SHA-256 of each copied model must match its `handoff.json` | Keep the source read-only until cut-over |
+| Analysis | Same image, new cluster and config | `tests/e2e_verify` against the new environment: 5 rows, `COMPLETED`, matching `model_sha256` | Point traffic and jobs back to the old cluster |
+| Training | Same training image and Job definition on the new GPU pool | Retrain one candidate and compare its `evaluation.json` with the old run | Keep training on the old provider |
+
+**Provider dependencies:**
+- **Already provider-neutral:** the code uses only PostgreSQL, the MongoDB protocol, Redis/Celery and open JSON model files. No cloud SDK is called from business logic (no boto3, and none of the Azure ML / Cosmos / Event Grid APIs the task excludes).
+- **Operational work:** Terraform per provider, identity setup, DNS/TLS, and re-tuning the autoscaler and Spot settings.
+- **Why Terraform and GitOps make this easier:**
+  - **Terraform:** a move rewrites the provider resources, but the workflow, the CI checks and the team's skills stay the same.
+  - **Argo CD:** Git is the single source of truth, so the new cluster is rebuilt from Git instead of copied by hand. Both clusters can run side by side during cut-over.
+  - **What still needs work:** the provider-specific parts, i.e. identity bindings, storage classes, the load balancer / ingress controller and node-pool settings.
+
+### Decision 8: Amazon EKS for every workload
+
+- **Why:**
+  - One platform runs the API, the workers, the batch jobs, the notebooks and the training, with the same image and Job definitions. Because Kubernetes manifests are portable, a later move to another provider changes the cluster, not the workloads.
+  - Spot pools, GPU taints and scale-to-zero are node-pool settings, not code changes.
+  - Moving provider changes the cluster, not the workloads.
+- **Alternative:** provider-specific managed services, for example ECS/Fargate for the API, AWS Batch for analysis, and SageMaker for training. Less to operate, but every piece is AWS-specific, so a later move rewrites the deployment of each workload.
+- **Trade-off:** a Kubernetes cluster has a control-plane fee and needs platform skills to run: upgrades, autoscaler, ingress, add-ons.
+
+### Decision 9: Spot with a node-local model cache for production analysis
+
+- **Why:** the worksheet shows $216 vs $600 per month, even after 20% retries. The cache cuts model transfer from 3,000 to 6 GiB/day, and jobs start without a 1.5 GiB download. Analysis jobs are retried by the Job controller, and results are written only in `db_update`, which upserts (`ON CONFLICT (experiment_id, image_id) DO UPDATE` in PostgreSQL, `update_one` in MongoDB). A rerun therefore overwrites rows instead of duplicating them.
+- **Alternative:** On-Demand nodes with no cache. Simpler and never interrupted.
+- **Trade-off:**
+  - Interruptions add latency to a batch, and a reclaimed node loses its cache.
+  - That upsert must stay in place: if `db_update` were changed to a plain insert, retries would create duplicate rows.
+  - The 20% overhead is the worksheet's assumption and needs measuring.
