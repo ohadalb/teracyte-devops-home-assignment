@@ -1,0 +1,101 @@
+# Data/ML workflow: train/evaluate a candidate, publish it through the gate, check the consumer contract and
+# run the analysis pipeline with the candidate selected by MODEL_PATH. The candidate is never promoted here:
+# there is no `promote` step, so nothing is selected for production by CI.
+name: ci-data-ml
+
+on:
+  # Model-only candidate: retrain and publish on demand without any code change. Publishes only, never promotes.
+  workflow_dispatch:
+  push:
+    paths:
+      - "examples/model_lifecycle/**"
+      - "scripts/model_handoff.py"
+      - "tests/test_model_lifecycle.py"
+      - "tests/test_model_handoff.py"
+      - ".github/workflows/ci-data-ml.yml"
+      # Shared paths, also in ci-core-dev.yml: the pipeline entry point, verifier, dependencies and databases.
+      - "scripts/run_local.py"
+      - "tests/e2e_verify.py"
+      - "requirements*.txt"
+      - "compose.yaml"
+  pull_request:
+    paths:
+      - "examples/model_lifecycle/**"
+      - "scripts/model_handoff.py"
+      - "tests/test_model_lifecycle.py"
+      - "tests/test_model_handoff.py"
+      - ".github/workflows/ci-data-ml.yml"
+      - "scripts/run_local.py"
+      - "tests/e2e_verify.py"
+      - "requirements*.txt"
+      - "compose.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: Train, gate, publish and run the candidate
+    runs-on: ubuntu-latest
+    env:
+      CANDIDATE_DIR: data/ci/candidate
+      REGISTRY: data/ci/model-registry
+      VERSION: candidate-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Install local dependencies
+        run: python -m pip install -r requirements-local.txt
+      - name: Prepare log directory
+        run: mkdir -p ci-logs
+      - name: Model lifecycle and handoff unit tests
+        run: python -m pytest -q tests/test_model_lifecycle.py tests/test_model_handoff.py
+      - name: Train and evaluate the candidate
+        run: |
+          set -o pipefail
+          python -m examples.model_lifecycle.train --output-dir "$CANDIDATE_DIR" 2>&1 | tee ci-logs/train.log
+      - name: Publish through the gate (no selection)
+        # Exits 1 with REJECTED <reason> when the candidate fails the format, consumer, baseline or threshold checks.
+        run: |
+          set -o pipefail
+          python -m scripts.model_handoff publish --candidate-dir "$CANDIDATE_DIR" --version "$VERSION" --registry "$REGISTRY" 2>&1 | tee ci-logs/publish.log
+      # 
+      - name: Load the published artifact with the supplied helper (demonstration)
+        # Not a second gate: `publish` above already ran the same checks before accepting the candidate.
+        # This loads the *published copy* with load_model/predict/evaluate so the log shows the task's
+        # "load the toy artifact with its supplied helper" evidence. It takes well under a second.
+        # If `check` ever becomes slow (e.g. a real model evaluation), remove this step: `publish` and the
+        # pipeline run below already cover it.
+        run: |
+          set -o pipefail
+          python -m scripts.model_handoff check --model-path "$REGISTRY/$VERSION/model.json" 2>&1 | tee ci-logs/consumer-check.log
+      - name: Start only the databases (no app image is built)
+        run: docker compose up -d --wait postgres mongo redis
+      - name: Analysis pipeline with the candidate via MODEL_PATH
+        # The expected digest comes from the candidate's handoff.json and is checked in PostgreSQL by e2e_verify.
+        run: |
+          set -o pipefail
+          SHA=$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['artifact']['sha256'])" "$REGISTRY/$VERSION/handoff.json")
+          MODEL_PATH="$REGISTRY/$VERSION/model.json" \
+            python -m tests.e2e_verify --expected-sha256 "$SHA" 2>&1 | tee ci-logs/candidate-e2e.log
+      - name: Dump compose state and logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a > ci-logs/compose-ps.txt 2>&1 || true
+          docker compose logs --no-color > ci-logs/compose.log 2>&1 || true
+      - name: Upload candidate registry and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-registry-and-logs
+          path: |
+            data/ci/model-registry/
+            ci-logs/
+          if-no-files-found: warn
+      - name: Tear down and remove volumes
+        if: always()
+        run: docker compose down -v

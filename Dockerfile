@@ -29,6 +29,10 @@ COPY pipelines/ pipelines/
 COPY scripts/ scripts/
 COPY tests/e2e_verify.py tests/e2e_verify.py
 
+# Supplied toy-model helpers (train.py) used by the model handoff gate in the runner.
+# The notebook and README are excluded by .dockerignore.
+COPY examples/ examples/
+
 # Mount point for the shared data volume. Owned by app so a fresh named volume is writable.
 RUN mkdir -p /app/data && chown app:app /app/data
 

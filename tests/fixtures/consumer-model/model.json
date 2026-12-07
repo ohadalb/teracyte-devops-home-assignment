@@ -1,0 +1,12 @@
+{
+  "coefficients": [
+    1.5,
+    -0.75
+  ],
+  "feature_names": [
+    "feature_a",
+    "feature_b"
+  ],
+  "format": "toy-linear-v1",
+  "intercept": 2.0
+}
