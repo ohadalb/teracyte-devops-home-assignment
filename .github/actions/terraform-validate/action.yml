@@ -1,0 +1,55 @@
+# Reusable Terraform check for the Dev workflow: format, backend-less init and validate only.
+# No cloud credentials, no plan, no apply. The caller must run actions/checkout first.
+name: terraform-validate
+description: Run terraform fmt -check, init -backend=false and validate in one directory
+
+inputs:
+  working_directory:
+    description: Directory that contains the Terraform configuration
+    required: true
+    default: "infra"
+  terraform_version:
+    description: Terraform version to install
+    required: false
+    default: "1.8.2"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform_version }}
+        terraform_wrapper: false
+
+    - name: Format check
+      id: fmt
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      run: terraform fmt -check -recursive
+
+    - name: Init without backend
+      id: init
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      run: terraform init -backend=false -input=false
+
+    - name: Validate
+      id: validate
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      run: terraform validate
+
+    - name: Write job summary
+      if: always()
+      shell: bash
+      run: |
+        {
+          echo "### Terraform validation: \`${{ inputs.working_directory }}\`"
+          echo ""
+          echo "| Check | Result |"
+          echo "|---|---|"
+          echo "| fmt -check -recursive | ${{ steps.fmt.outcome }} |"
+          echo "| init -backend=false | ${{ steps.init.outcome }} |"
+          echo "| validate | ${{ steps.validate.outcome }} |"
+        } >> "$GITHUB_STEP_SUMMARY"

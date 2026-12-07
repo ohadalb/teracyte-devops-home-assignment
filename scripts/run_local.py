@@ -25,6 +25,8 @@ def main() -> None:
     if not manifest_path.exists():
         generate_data(data_dir)
     manifest = json.loads(manifest_path.read_text())
+    # MODEL_PATH (set in compose/.env) selects a published model; empty or unset uses the manifest default.
+    model_path = os.getenv("MODEL_PATH") or manifest["model_path"]
     mongo_url = os.getenv("MONGO_URL", "mongodb://localhost:27018")
     with MongoClient(mongo_url) as mongo:
         mongo["experiments"]["experiments"].update_one(
@@ -47,7 +49,7 @@ def main() -> None:
         subprocess.run([
             sys.executable, "-m", "pipelines.steps.ml_infer.run", "--experiment-id", args.experiment_id,
             "--image-id", image_id, "--image-path", str(image_path),
-            "--preprocess", str(preprocess), "--model-path", manifest["model_path"],
+            "--preprocess", str(preprocess), "--model-path", model_path,
             "--output", str(image_work / "inference.json"),
         ], cwd=ROOT, check=True)
     subprocess.run([

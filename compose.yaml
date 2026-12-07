@@ -9,6 +9,8 @@ x-app-env: &app-env
   MONGO_URL: mongodb://mongo:27017
   CELERY_BROKER_URL: redis://redis:6379/0
   CELERY_RESULT_BACKEND: redis://redis:6379/1
+  # Model selection: empty uses the manifest default; otherwise a path under /app/data (see docs/containers.md).
+  MODEL_PATH: ${MODEL_PATH:-}
 
 x-deps-healthy: &deps-healthy
   postgres:

@@ -120,7 +120,8 @@ def main() -> int:
     if not manifest_path.exists():
         generate_data(DATA_DIR)
     manifest = json.loads(manifest_path.read_text())
-    model_path = ROOT / manifest["model_path"]  # relative paths resolve from the repo root, as in run_local
+    # Same resolution as run_local: MODEL_PATH if set, else the manifest model; relative paths resolve from the repo root.
+    model_path = ROOT / (os.getenv("MODEL_PATH") or manifest["model_path"])
 
     # The expected digest comes from outside the run: CLI, env, or the fixture file before execution.
     if args.expected_sha256:
